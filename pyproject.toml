@@ -1,0 +1,58 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "text2cad"
+version = "0.1.0"
+dynamic = ["version"]
+description = "Generate parametric 3D CAD models from natural language with a fine-tuned code LLM"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "GPL-3.0-or-later" }
+authors = [{ name = "Rémi Boivin" }]
+dependencies = [
+    "huggingface_hub>=0.26",
+    "typer>=0.12",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "ruff", "mypy"]
+
+[project.urls]
+Repository = "https://github.com/remiboivin021/text2cad"
+Documentation = "https://remiboivin021.github.io/text2cad/"
+
+[tool.setuptools.dynamic]
+version = { attr = "text2cad.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "slow: executes CAD code on many samples",
+    "gpu: requires a CUDA GPU (skipped by default)",
+]
+addopts = "-m 'not gpu'"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.mypy]
+python_version = "3.11"
+packages = ["text2cad"]
+mypy_path = "src"
+strict = true
+
+[project.scripts]
+text2cad = "text2cad.cli:app"

@@ -1,0 +1,111 @@
+name: GitHub Project Automation
+
+on:
+  push:
+    branches-ignore: [main, master]
+  pull_request:
+    types: [opened, ready_for_review]
+
+concurrency:
+  group: project-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  update-project-status:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Extraire le numéro d'issue depuis la branche
+        id: extract
+        env:
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          ISSUE_NUM=$(echo "$BRANCH" | sed -nE 's|^[^/]+/([0-9]+)-.*|\1|p')
+          echo "Branche détectée : $BRANCH -> Issue #$ISSUE_NUM"
+          echo "issue_number=$ISSUE_NUM" >> $GITHUB_OUTPUT
+
+      - name: Déterminer le statut cible
+        id: target
+        if: steps.extract.outputs.issue_number != ''
+        env:
+          EVENT: ${{ github.event_name }}
+          CREATED: ${{ github.event.created }}
+          COMMITS: ${{ toJSON(github.event.commits) }}
+        run: |
+          if [ "$EVENT" = "pull_request" ]; then
+            echo "status=In Review" >> $GITHUB_OUTPUT
+            echo "only_from=" >> $GITHUB_OUTPUT
+          else
+            NB=$(echo "${COMMITS:-[]}" | jq 'if . == null then 0 else length end')
+            echo "created=$CREATED | commits=$NB"
+            if [ "$CREATED" = "true" ] && [ "$NB" = "0" ]; then
+              echo "status=Ready" >> $GITHUB_OUTPUT
+              echo "only_from=" >> $GITHUB_OUTPUT
+            elif [ "$NB" != "0" ]; then
+              echo "status=In Progress" >> $GITHUB_OUTPUT
+              # Ne passe en In Progress que depuis ces statuts (vide = pas encore de statut)
+              echo "only_from=,ready,todo" >> $GITHUB_OUTPUT
+            fi
+          fi
+
+      - name: Changer la colonne via GitHub CLI
+        if: steps.target.outputs.status != ''
+        env:
+          GH_TOKEN: ${{ secrets.PROJECT_TOKEN }}
+          PROJECT_OWNER: "remiboivin021"
+          PROJECT_NUMBER: "3"
+          ISSUE_NUMBER: ${{ steps.extract.outputs.issue_number }}
+          TARGET_STATUS: ${{ steps.target.outputs.status }}
+          ONLY_FROM: ${{ steps.target.outputs.only_from }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          echo "Issue: #$ISSUE_NUMBER | Cible: $TARGET_STATUS"
+
+          STATE=$(gh issue view "$ISSUE_NUMBER" --repo "$REPO" --json state -q .state || echo "MISSING")
+          if [ "$STATE" != "OPEN" ]; then
+            echo "Issue fermée ou introuvable ($STATE), aucune action."
+            exit 0
+          fi
+
+          ITEM_ID=$(gh project item-add "$PROJECT_NUMBER" --owner "$PROJECT_OWNER" \
+            --url "https://github.com/$REPO/issues/$ISSUE_NUMBER" --format json | jq -r '.id')
+
+          # Statut actuel de l'item
+          CURRENT=$(gh api graphql -f id="$ITEM_ID" -f query='
+            query($id: ID!) {
+              node(id: $id) {
+                ... on ProjectV2Item {
+                  fieldValueByName(name: "Status") {
+                    ... on ProjectV2ItemFieldSingleSelectValue { name }
+                  }
+                }
+              }
+            }' --jq '.data.node.fieldValueByName.name // ""')
+          echo "Statut actuel : '${CURRENT}'"
+
+          if [ -n "$ONLY_FROM" ]; then
+            CUR_LC=$(echo "$CURRENT" | tr '[:upper:]' '[:lower:]')
+            if ! echo ",$ONLY_FROM," | grep -q ",$CUR_LC,"; then
+              echo "Déjà en '$CURRENT', pas de changement."
+              exit 0
+            fi
+          fi
+
+          PROJECT_ID=$(gh project view "$PROJECT_NUMBER" --owner "$PROJECT_OWNER" --format json | jq -r '.id')
+          FIELD_JSON=$(gh project field-list "$PROJECT_NUMBER" --owner "$PROJECT_OWNER" --format json \
+            | jq -c '.fields[] | select(.name=="Status")')
+          FIELD_ID=$(echo "$FIELD_JSON" | jq -r '.id')
+          echo "Options disponibles : $(echo "$FIELD_JSON" | jq -r '[.options[].name] | join(", ")')"
+          OPTION_ID=$(echo "$FIELD_JSON" | jq -r --arg s "$TARGET_STATUS" \
+            '.options[] | select((.name | ascii_downcase) == ($s | ascii_downcase)) | .id')
+
+          for v in ITEM_ID PROJECT_ID FIELD_ID OPTION_ID; do
+            if [ -z "${!v}" ] || [ "${!v}" = "null" ]; then
+              echo "::error::$v vide"
+              exit 1
+            fi
+          done
+
+          gh project item-edit --project-id "$PROJECT_ID" --id "$ITEM_ID" \
+            --field-id "$FIELD_ID" --single-select-option-id "$OPTION_ID"
+          echo "Succès : Issue #$ISSUE_NUMBER déplacée vers $TARGET_STATUS"
